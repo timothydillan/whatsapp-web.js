@@ -298,6 +298,20 @@ exports.LoadUtils = () => {
             ...botOptions,
             ...extraOptions
         };
+
+        // MediaData (from processMediaData above) is a WhatsApp model whose
+        // private __x_id is an enumerable own property. Spreading mediaOptions
+        // copies it onto this plain object, and on WhatsApp Web builds from
+        // ~2026-09-17 Msg initialisation reads __x_id as the message id, so
+        // getValidatedSender() throws "Data passed to getter must include an id
+        // property (it's how we memoize) but got undefined". Every media send
+        // to a group or @lid chat failed this way; text never did.
+        //
+        // Port of upstream wwebjs/whatsapp-web.js@064a3d5 (#201923), minus its
+        // `if (message.__x_id)` guard: the collision is the key being present,
+        // and its value is typically undefined, so a truthiness check can skip
+        // exactly the case it exists to fix. delete on an absent key is a no-op.
+        delete message.__x_id;
         
         // Bot's won't reply if canonicalUrl is set (linking)
         if (botOptions) {
