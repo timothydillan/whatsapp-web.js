@@ -32,6 +32,14 @@ async function exposeFunctionIfAbsent(page, name, fn) {
                 // If removal fails, the binding is still usable from the previous expose
                 // This can happen in older Puppeteer versions
             }
+        } else if (/Target closed|Session closed/i.test(err.message || '')) {
+            // Puppeteer registers the function in every frame, so a short-lived
+            // iframe closing meanwhile (WhatsApp's pdf-viewer) rejects the whole
+            // call even though the main frame got its binding. Retrying would
+            // throw 'already exists', so check the main frame instead.
+            // See: https://github.com/wwebjs/whatsapp-web.js/issues/201946
+            await page.waitForFunction((name) => !!window[name], { polling: 100, timeout: 5000 }, name)
+                .catch(() => { throw err; });
         } else {
             throw err;
         }

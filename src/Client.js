@@ -19,6 +19,11 @@ const { ClientInfo, Message, MessageMedia, Contact, Location, Poll, PollVote, Gr
 const NoAuth = require('./authStrategies/NoAuth');
 const {exposeFunctionIfAbsent} = require('./util/Puppeteer');
 
+// A large account can take a while to open its socket after a cold start
+const SOCKET_SETTLE_TIMEOUT_MS = 120000;
+// Page changes tolerated during one inject() before giving up
+const MAX_INJECT_RESTARTS = 5;
+
 /**
  * Starting point for interacting with the WhatsApp Web API
  * @extends {EventEmitter}
@@ -90,6 +95,8 @@ class Client extends EventEmitter {
         this.lastLoggedOut = false;
         this._authEventListenersInjected = false; // Prevent duplicate event listeners
         this._readyEmitted = false; // Prevent duplicate READY events
+        this._syncInProgress = false; // Prevent overlapping Store injection
+        this._injectRun = null; // The inject() currently running, if any
 
         Util.setFfmpegPath(this.options.ffmpegPath);
     }
@@ -123,23 +130,24 @@ class Client extends EventEmitter {
             await this.pupPage.evaluate(ExposeLegacyAuthStore, moduleRaid.toString());
         }
 
-        const needAuthentication = await this.pupPage.evaluate(async () => {
-            let state = window.AuthStore.AppState.state;
-
-            if (state === 'OPENING' || state === 'UNLAUNCHED' || state === 'PAIRING') {
-                // wait till state changes
-                await new Promise(r => {
-                    window.AuthStore.AppState.on('change:state', function waitTillInit(_AppState, state) {
-                        if (state !== 'OPENING' && state !== 'UNLAUNCHED' && state !== 'PAIRING') {
-                            window.AuthStore.AppState.off('change:state', waitTillInit);
-                            r();
-                        } 
-                    });
-                }); 
-            }
-            state = window.AuthStore.AppState.state;
-            return state == 'UNPAIRED' || state == 'UNPAIRED_IDLE';
+        // Wait for the socket to settle. Polled on a timer rather than on animation
+        // frames, which can stop in a headless page, and bounded so a socket that
+        // never opens is reported instead of hanging forever.
+        const settleTimeout = Math.max(this.options.authTimeoutMs, SOCKET_SETTLE_TIMEOUT_MS);
+        const settled = await this.pupPage.waitForFunction(() => {
+            // This wait carries over to the next page, where AuthStore is not exposed yet
+            if (!window.AuthStore) return 'PAGE_CHANGED';
+            const state = window.AuthStore.getState();
+            return state && !['OPENING', 'UNLAUNCHED', 'PAIRING'].includes(state) ? state : false;
+        }, { polling: 250, timeout: settleTimeout }).catch((err) => {
+            if (err?.name !== 'TimeoutError') throw err;
+            throw new Error(`WhatsApp Web did not open its socket within ${settleTimeout / 1000}s`);
         });
+        const settledState = await settled.jsonValue();
+        if (settledState === 'PAGE_CHANGED') {
+            throw new Error('Execution context was destroyed: the page changed while its socket was opening');
+        }
+        const needAuthentication = settledState === 'UNPAIRED' || settledState === 'UNPAIRED_IDLE';
 
         // Detect logout: if we were previously ready but now need authentication
         const isUnpairedState = (s) => s === 'UNPAIRED' || s === 'UNPAIRED_IDLE';
@@ -147,7 +155,7 @@ class Client extends EventEmitter {
             // Debounce: WhatsApp can briefly appear unpaired during reload
             await new Promise(r => setTimeout(r, 1500));
 
-            const stateNow = await this.pupPage.evaluate(() => window.AuthStore?.AppState?.state);
+            const stateNow = await this.pupPage.evaluate(() => window.AuthStore?.getState?.());
 
             if (!isUnpairedState(stateNow)) {
                 // False alarm: session restored after brief unpaired state
@@ -182,16 +190,6 @@ class Client extends EventEmitter {
 
             // Register qr/code events
             if (pairWithPhoneNumber.phoneNumber) {
-                await exposeFunctionIfAbsent(this.pupPage, 'onCodeReceivedEvent', async (code) => {
-                    /**
-                    * Emitted when a pairing code is received
-                    * @event Client#code
-                    * @param {string} code Code
-                    * @returns {string} Code that was just received
-                    */
-                    this.emit(Events.CODE_RECEIVED, code);
-                    return code;
-                });
                 this.requestPairingCode(pairWithPhoneNumber.phoneNumber, pairWithPhoneNumber.showNotification, pairWithPhoneNumber.intervalMs);
             } else {
                 let qrRetries = 0;
@@ -219,36 +217,78 @@ class Client extends EventEmitter {
                     const identityKeyB64 = window.AuthStore.Base64Tools.encodeB64(registrationInfo.identityKeyPair.pubKey);
                     const advSecretKey = await window.AuthStore.RegistrationUtils.getADVSecretKey();
                     const platform = window.AuthStore.RegistrationUtils.DEVICE_PLATFORM;
-                    const getQR = (ref) => ref + ',' + staticKeyB64 + ',' + identityKeyB64 + ',' + advSecretKey + ',' + platform;
+                    // The phone only accepts the code in the form WhatsApp paints it, which
+                    // now carries a link prefix; the bare code scans but never links. Prefer
+                    // the painted value so a future change of format is picked up by itself,
+                    // and rebuild the same thing when the page has not painted one.
+                    // See: https://github.com/wwebjs/whatsapp-web.js/issues/202000
+                    const rebuiltQR = () => {
+                        const ref = window.AuthStore.Conn.ref;
+                        return ref && 'https://wa.me/settings/linked_devices#' + [ref, staticKeyB64, identityKeyB64, advSecretKey, platform].join(',');
+                    };
+                    const paintedQR = () => {
+                        const holder = document.querySelector('[data-ref]');
+                        return holder?.querySelector('canvas') ? holder.getAttribute('data-ref') : null;
+                    };
 
-                    window.onQRChangedEvent(getQR(window.AuthStore.Conn.ref)); // initial qr
-                    window.AuthStore.Conn.on('change:ref', (_, ref) => { window.onQRChangedEvent(getQR(ref)); }); // future QR changes
+                    const PAINT_GRACE_MS = 5000;
+                    const startedAt = Date.now();
+                    let lastQR = null;
+                    const publishQR = () => {
+                        const state = window.AuthStore.getState();
+                        if (state === 'CONNECTED') { // linked: stop looking
+                            clearInterval(window._wwebjsQrTimer);
+                            return;
+                        }
+                        if (state !== 'UNPAIRED') return;
+                        const qr = paintedQR() || (Date.now() - startedAt > PAINT_GRACE_MS ? rebuiltQR() : null);
+                        if (!qr || qr === lastQR) return;
+                        lastQR = qr;
+                        window.onQRChangedEvent(qr);
+                    };
+                    clearInterval(window._wwebjsQrTimer);
+                    window._wwebjsQrTimer = setInterval(publishQR, 500);
+                    publishQR();
                 });
             }
         }
 
         await exposeFunctionIfAbsent(this.pupPage, 'onAuthAppStateChangedEvent', async (state) => {
             if (state == 'UNPAIRED_IDLE' && !pairWithPhoneNumber.phoneNumber) {
-                // refresh qr code
-                window.Store.Cmd.refreshQR();
+                // WhatsApp stops rotating the QR after a few minutes: ask for a new one
+                await this.pupPage.evaluate(() => {
+                    const bus = window.AuthStore.EventBus;
+                    return typeof bus?.triggerRefreshQR === 'function'
+                        ? bus.triggerRefreshQR()
+                        : window.AuthStore.Cmd.refreshQR?.();
+                }).catch((err) => console.error('[wwebjs] could not refresh the QR code:', err.message));
             }
         });
 
         await exposeFunctionIfAbsent(this.pupPage, 'onAppStateHasSyncedEvent', async () => {
-            // Guard against multiple READY events (e.g., if hasSynced toggles true->false->true)
-            if (this._readyEmitted) return;
+            // hasSynced can fire more than once while the first call is still working
+            if (this._syncInProgress) return;
+            this._syncInProgress = true;
 
             try {
-                const authEventPayload = await this.authStrategy.getAuthEventPayload();
-                /**
-                 * Emitted when authentication is successful
-                 * @event Client#authenticated
-                 */
-                this.emit(Events.AUTHENTICATED, authEventPayload);
-
                 const injected = await this.pupPage.evaluate(async () => {
                     return typeof window.Store !== 'undefined' && typeof window.WWebJS !== 'undefined';
                 });
+
+                // Guard against multiple READY events (e.g., if hasSynced toggles true->false->true).
+                // Only when this page is already set up: WhatsApp reloads itself now and then, and
+                // the new page starts without Store. Returning here on that page left the client
+                // connected but unable to send or receive.
+                if (this._readyEmitted && injected) return;
+
+                if (!this._readyEmitted) {
+                    const authEventPayload = await this.authStrategy.getAuthEventPayload();
+                    /**
+                     * Emitted when authentication is successful
+                     * @event Client#authenticated
+                     */
+                    this.emit(Events.AUTHENTICATED, authEventPayload);
+                }
 
                 if (!injected) {
                     if (this.options.webVersionCache.type === 'local' && this.currentIndexHtml) {
@@ -317,7 +357,15 @@ class Client extends EventEmitter {
                         console.warn('[wwebjs] WAWebSetPushnameConnAction module not available after timeout');
                     });
 
-                    await this.attachEventListeners();
+                }
+
+                // Outside the block above so that a page whose Store was injected by an attempt
+                // that then failed still gets its listeners. Does nothing if they are attached.
+                await this.attachEventListeners();
+
+                if (this._readyEmitted) {
+                    console.log('[wwebjs] WhatsApp Web reloaded its page; the session was set up again');
+                    return;
                 }
                 /**
                  * Emitted when the client has initialized and is ready to receive messages.
@@ -333,6 +381,8 @@ class Client extends EventEmitter {
                 const error = err instanceof Error ? err : new Error(String(err));
                 console.error('[wwebjs] Error in onAppStateHasSyncedEvent:', error.message);
                 this.emit(Events.AUTHENTICATION_FAILURE, error.message);
+            } finally {
+                this._syncInProgress = false;
             }
         });
         let lastPercent = null;
@@ -364,21 +414,27 @@ class Client extends EventEmitter {
 
                 const appState = window.AuthStore.AppState;
 
+                // /login/ has no socket model. Nothing syncs there either: once the phone
+                // links, WhatsApp loads the main page and inject() runs again on it.
+                if (!appState) {
+                    window.AuthStore.EventBus?.on('set_socket_state', (state) => { window.onAuthAppStateChangedEvent(state); });
+                }
+
                 // Fix race condition: If hasSynced is already true (fast session restore),
                 // the change:hasSynced event will never fire. Check current state immediately.
                 // See: https://github.com/pedroslopez/whatsapp-web.js/pull/5748
-                if (appState.hasSynced) {
+                if (appState?.hasSynced) {
                     window.onAppStateHasSyncedEvent();
                 }
 
                 // Register listener for future state changes
-                appState.on('change:hasSynced', (_AppState, hasSynced) => {
+                appState?.on('change:hasSynced', (_AppState, hasSynced) => {
                     if (hasSynced) {
                         window.onAppStateHasSyncedEvent();
                     }
                 });
 
-                appState.on('change:state', (_AppState, state) => { window.onAuthAppStateChangedEvent(state); });
+                appState?.on('change:state', (_AppState, state) => { window.onAuthAppStateChangedEvent(state); });
                 window.AuthStore.Cmd.on('offline_progress_update', () => {
                     window.onOfflineProgressUpdateEvent(window.AuthStore.OfflineMessageHandler.getOfflineDeliveryProgress());
                 });
@@ -394,6 +450,38 @@ class Client extends EventEmitter {
             });
             this._authEventListenersInjected = true;
         }
+    }
+
+    /**
+     * Runs inject() until it completes on the page that is actually showing.
+     * A page change destroys whatever inject() was doing, so it starts over on the
+     * new page instead of failing the whole initialization. Calls are serialized: a
+     * navigation that arrives while one is running asks it to go round again.
+     * Private function
+     */
+    async _injectCurrentPage() {
+        const page = this.pupPage;
+        if (this._injectRun?.page === page) {
+            this._injectRun.again = true;
+            return this._injectRun.done;
+        }
+
+        const run = { page, again: false };
+        this._injectRun = run;
+        run.done = (async () => {
+            for (let interrupted = 0; ;) {
+                run.again = false;
+                try {
+                    await this.inject();
+                    if (!run.again) return;
+                } catch (err) {
+                    const pageChanged = run.again || /context was destroyed|Cannot find context|frame (?:was |got )?detached|detached frame/i.test(err?.message || '');
+                    if (!pageChanged || page.isClosed() || this.pupPage !== page || ++interrupted > MAX_INJECT_RESTARTS) throw err;
+                    await new Promise(r => setTimeout(r, 250));
+                }
+            }
+        })().finally(() => { if (this._injectRun === run) this._injectRun = null; });
+        return run.done;
     }
 
     /**
@@ -413,6 +501,13 @@ class Client extends EventEmitter {
 
         browser = null;
         page = null;
+
+        // A new browser is a new session. These survived a destroy(), so a client that
+        // had been ready once could never report ready again after being re-initialized.
+        this._readyEmitted = false;
+        this._authEventListenersInjected = false;
+        this._syncInProgress = false;
+        this.lastLoggedOut = false;
 
         await this.authStrategy.beforeBrowserInitialized();
 
@@ -456,37 +551,35 @@ class Client extends EventEmitter {
             referer: 'https://whatsapp.com/'
         });
 
-        await this.inject();
-
+        // Registered before the first inject(): WhatsApp answers a logged-out session on
+        // the main page and then moves it to /login/, often while inject() is running.
         this.pupPage.on('framenavigated', async (frame) => {
+            // Short-lived iframes (pdf-viewer, etc.) navigate too; only the page matters
+            if (frame.parentFrame() !== null) return;
+
             try {
-                if(frame.url().includes('post_logout=1') || this.lastLoggedOut) {
+                // Only a session that was up can be logged out. A profile whose session ended
+                // while nobody was watching also arrives with post_logout=1; there is nothing
+                // to report then, and logout() would delete the profile this browser is about
+                // to save the new link in.
+                if(this.lastLoggedOut || (this._readyEmitted && frame.url().includes('post_logout=1'))) {
+                    this.lastLoggedOut = false;
+                    this._readyEmitted = false;
                     this.emit(Events.DISCONNECTED, 'LOGOUT');
                     await this.authStrategy.logout();
                     await this.authStrategy.beforeBrowserInitialized();
                     await this.authStrategy.afterBrowserInitialized();
-                    this.lastLoggedOut = false;
                 }
-                await this.inject();
-
-                // Re-attach message event listeners if session was already ready.
-                // Page navigation clears the page context, destroying Store.Msg listeners.
-                if (this._readyEmitted) {
-                    const storeAvailable = await this.pupPage.evaluate(() => {
-                        return typeof window.Store !== 'undefined' && typeof window.WWebJS !== 'undefined';
-                    }).catch(() => false);
-
-                    if (storeAvailable) {
-                        await this.attachEventListeners();
-                    }
-                }
+                await this._injectCurrentPage();
             } catch (err) {
                 // Prevent unhandled rejections from silently killing the session.
-                // Without this, a failed inject() or attachEventListeners() leaves the
-                // session connected but unable to receive messages ("zombie state").
+                // Without this, a failed inject() leaves the session connected but
+                // unable to receive messages ("zombie state").
                 console.error('[wwebjs] framenavigated handler error:', err.message || err);
             }
         });
+
+        await this._injectCurrentPage();
 
         this.pupPage.on('error', (err) => {
             console.error('[wwebjs] Page error:', err.message);
@@ -501,6 +594,16 @@ class Client extends EventEmitter {
      * @returns {Promise<string>} - Returns a pairing code in format "ABCDEFGH"
      */
     async requestPairingCode(phoneNumber, showNotification = true, intervalMs = 180000) {
+        await exposeFunctionIfAbsent(this.pupPage, 'onCodeReceivedEvent', async (code) => {
+            /**
+            * Emitted when a pairing code is received
+            * @event Client#code
+            * @param {string} code Code
+            * @returns {string} Code that was just received
+            */
+            this.emit(Events.CODE_RECEIVED, code);
+            return code;
+        });
         return await this.pupPage.evaluate(async (phoneNumber, showNotification, intervalMs) => {
             const getCode = async () => {
                 while (!window.AuthStore.PairingCodeLinkUtils) {
@@ -514,7 +617,8 @@ class Client extends EventEmitter {
                 clearInterval(window.codeInterval); // remove existing interval
             }
             window.codeInterval = setInterval(async () => {
-                if (window.AuthStore.AppState.state != 'UNPAIRED' && window.AuthStore.AppState.state != 'UNPAIRED_IDLE') {
+                const state = window.AuthStore.getState();
+                if (state != 'UNPAIRED' && state != 'UNPAIRED_IDLE') {
                     clearInterval(window.codeInterval);
                     return;
                 }
@@ -1069,6 +1173,7 @@ class Client extends EventEmitter {
             if (window.Store && window.Store.AppState && typeof window.Store.AppState.logout === 'function') {
                 return window.Store.AppState.logout();
             }
+            return window.require('WAWebBackendEventBus')?.BackendEventBus?.triggerLogout?.();
         });
         await this.pupBrowser.close();
         
@@ -1601,8 +1706,7 @@ class Client extends EventEmitter {
      */
     async getState() {
         return await this.pupPage.evaluate(() => {
-            if(!window.Store || !window.Store.AppState) return null;
-            return window.Store.AppState.state;
+            return window.Store?.AppState?.state ?? window.AuthStore?.getState?.() ?? null;
         });
     }
 
